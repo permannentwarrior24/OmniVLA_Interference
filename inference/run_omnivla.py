@@ -38,7 +38,7 @@ from prismatic.models.backbones.llm.prompting import PurePromptBuilder
 from prismatic.training.train_utils import get_current_action_mask, get_next_actions_mask
 from prismatic.vla.constants import ACTION_DIM, NUM_ACTIONS_CHUNK, POSE_DIM, ACTION_PROPRIO_NORMALIZATION_TYPE
 
-from transformers import AutoConfig, AutoProcessor, AutoModelForVision2Seq, AutoImageProcessor
+from transformers import AutoConfig, AutoProcessor, AutoModelForVision2Seq, AutoImageProcessor, AutoTokenizer
 
 # ===============================================================
 # Utility Functions
@@ -49,6 +49,8 @@ def remove_ddp_in_checkpoint(state_dict: dict) -> dict:
 def load_checkpoint(module_name: str, path: str, step: int, device: str = "cpu") -> dict:
     if not os.path.exists(os.path.join(path, f"{module_name}--{step}_checkpoint.pt")) and module_name == "pose_projector":
         module_name = "proprio_projector"
+    if not os.path.exists(os.path.join(path, f"{module_name}--{step}_checkpoint.pt")) and module_name == "action_head":
+        module_name = "dist_head"
     checkpoint_path = os.path.join(path, f"{module_name}--{step}_checkpoint.pt")
     print(f"Loading checkpoint: {checkpoint_path}")
     state_dict = torch.load(checkpoint_path, map_location=device)
@@ -481,10 +483,10 @@ class Inference:
 # ===============================================================
 class InferenceConfig:
     resume: bool = True
-    vla_path: str = "./omnivla-original"
-    resume_step: Optional[int] = 120000    
-    #vla_path: str = "./omnivla-finetuned-cast"    
-    #resume_step: Optional[int] = 210000
+    vla_path: str = "/root/autodl-tmp/OmniVLA/omnivla-original"
+    resume_step: Optional[int] = 120000
+    # vla_path: str = "/root/autodl-tmp/OmniVLA/omnivla-original"
+    # resume_step: Optional[int] = 120000
     use_l1_regression: bool = True
     use_diffusion: bool = False
     use_film: bool = False
@@ -517,7 +519,13 @@ def define_model(cfg: InferenceConfig) -> None:
     AutoModelForVision2Seq.register(OpenVLAConfig, OpenVLAForActionPrediction_MMNv1)
     
     # Load processor and VLA
-    processor = AutoProcessor.from_pretrained(cfg.vla_path, trust_remote_code=True)
+    # Note: AutoProcessor.from_pretrained fails for custom model types like "openvla"
+    # because transformers doesn't have a tokenizer mapping for it.
+    # Solution: Manually load tokenizer and image processor, then construct PrismaticProcessor.
+    tokenizer = AutoTokenizer.from_pretrained(cfg.vla_path, trust_remote_code=True)
+    image_processor = PrismaticImageProcessor.from_pretrained(cfg.vla_path, trust_remote_code=True)
+    processor = PrismaticProcessor(image_processor=image_processor, tokenizer=tokenizer)
+
     vla = AutoModelForVision2Seq.from_pretrained(
         cfg.vla_path,
         torch_dtype=torch.bfloat16,
