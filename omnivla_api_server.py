@@ -29,7 +29,6 @@ import torch
 import torch.nn as nn
 from torch.nn.utils.rnn import pad_sequence
 from PIL import Image as PILImage
-import utm
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -81,8 +80,9 @@ class InferenceResponse(BaseModel):
     """推理响应"""
     uuid: str
     waypoints: List[List[float]]  # 8个路径点，每个点 [dx, dy, hx, hy]
-    linear_vel: float  # 线速度
-    angular_vel: float  # 角速度
+    velocities: List[List[float]]  # 8步速度序列，每步 [linear_vel, angular_vel]
+    linear_vel: float  # 线速度（兼容旧接口，取第5步）
+    angular_vel: float  # 角速度（兼容旧接口，取第5步）
     status: str  # "success" 或 "error"
     message: Optional[str] = None  # 错误信息（如有）
     inference_time: Optional[float] = None  # 推理耗时（秒）
@@ -413,7 +413,11 @@ def run_inference(
 ) -> tuple:
     """
     运行 OmniVLA 推理
-    返回: (waypoints, linear_vel, angular_vel)
+    返回: (waypoints, velocities, linear_vel, angular_vel)
+    - waypoints: 8×4 路径点
+    - velocities: 8×2 速度序列 [[v, ω], ...]
+    - linear_vel: 兼容旧接口（第5步线速度）
+    - angular_vel: 兼容旧接口（第5步角速度）
     """
     global state
 
@@ -423,8 +427,7 @@ def run_inference(
     # 创建黑色目标图像（如果没有真实目标）
     goal_image_PIL = PILImage.new("RGB", current_image_pil.size, color=(0, 0, 0))
 
-    # 计算目标姿态（使用默认值或从参数计算）
-    # 使用默认目标姿态
+    # 默认目标姿态（正前方 10m，不使用 GPS）
     goal_pose_loc_norm = np.array([
         1.0 / state.metric_waypoint_spacing,
         -10.0 / state.metric_waypoint_spacing,
@@ -432,7 +435,7 @@ def run_inference(
         np.sin(-90.0 / 180.0 * math.pi)
     ])
 
-    # dummy actions
+    # dummy actions（用于构建输入序列，模型会忽略具体值）
     actions = np.random.rand(8, 4)
 
     # 准备batch数据
@@ -440,7 +443,7 @@ def run_inference(
         language_prompt,
         actions,
         goal_pose_loc_norm,
-        current_image_pil,
+        current_image_PIL,
         goal_image_PIL,
         state.action_tokenizer,
         state.processor
@@ -490,19 +493,25 @@ def run_inference(
             taskid.to(torch.bfloat16).to(state.device)
         )
 
-    # 提取路径点
-    waypoints = predicted_actions.float().cpu().numpy()[0]  # (8, 4)
+    # 提取路径点 (8, 4)
+    waypoints = predicted_actions.float().cpu().numpy()[0]
 
-    # 计算速度
-    waypoint_select = 4
-    chosen_waypoint = waypoints[waypoint_select].copy()
-    linear_vel, angular_vel = calculate_velocities(
-        chosen_waypoint[0], chosen_waypoint[1],
-        chosen_waypoint[2], chosen_waypoint[3],
-        state.metric_waypoint_spacing
-    )
+    # 计算 8 步速度序列
+    velocities = []
+    for i in range(NUM_ACTIONS_CHUNK):
+        wp = waypoints[i]
+        v, w = calculate_velocities(
+            wp[0], wp[1], wp[2], wp[3],
+            state.metric_waypoint_spacing
+        )
+        velocities.append([v, w])
 
-    return waypoints.tolist(), linear_vel, angular_vel
+    # 兼容旧接口：取第 5 步速度
+    compat_idx = min(4, NUM_ACTIONS_CHUNK - 1)
+    linear_vel = velocities[compat_idx][0]
+    angular_vel = velocities[compat_idx][1]
+
+    return waypoints.tolist(), velocities, linear_vel, angular_vel
 
 
 # ============== FastAPI 应用 ==============
@@ -537,7 +546,7 @@ async def inference(request: InferenceRequest):
         current_image_pil = decode_image_from_base64(request.image_base64)
 
         # 运行推理
-        waypoints, linear_vel, angular_vel = run_inference(
+        waypoints, velocities, linear_vel, angular_vel = run_inference(
             current_image_pil,
             request.prompt,
             request.goal_lat,
@@ -550,6 +559,7 @@ async def inference(request: InferenceRequest):
         return InferenceResponse(
             uuid=request.uuid,
             waypoints=waypoints,
+            velocities=velocities,
             linear_vel=linear_vel,
             angular_vel=angular_vel,
             status="success",
@@ -562,6 +572,7 @@ async def inference(request: InferenceRequest):
         return InferenceResponse(
             uuid=request.uuid,
             waypoints=[],
+            velocities=[],
             linear_vel=0.0,
             angular_vel=0.0,
             status="error",

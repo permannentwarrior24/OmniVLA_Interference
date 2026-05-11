@@ -10,7 +10,7 @@
 
 - **多模态推理**：支持语言指令、图像、GPS 位姿等多种输入模态
 - **轨迹预测**：生成 8 个未来路径点，每个点包含 (dx, dy, cos θ, sin θ)
-- **速度计算**：基于 PD 控制器计算线速度和角速度
+- **速度计算**：基于 PD 控制器为 8 个路径点各计算一对 (v, ω)，返回完整速度序列
 - **API 服务**：FastAPI 框架提供 RESTful 接口
 
 ### 模型架构
@@ -124,8 +124,9 @@ Response:
 {
   "uuid": "请求唯一标识",
   "waypoints": [[dx, dy, hx, hy], ...],  // 8 个路径点
-  "linear_vel": 0.3,                      // 线速度 (m/s)
-  "angular_vel": 0.1,                     // 角速度 (rad/s)
+  "velocities": [[v, w], ...],            // 8 步速度序列 (新增)
+  "linear_vel": 0.3,                      // 线速度 (m/s)，兼容旧接口，取第5步
+  "angular_vel": 0.1,                     // 角速度 (rad/s)，兼容旧接口，取第5步
   "status": "success",
   "inference_time": 1.5
 }
